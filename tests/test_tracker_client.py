@@ -92,14 +92,17 @@ def test_request_sends_basic_auth_and_params():
         seen["params"] = dict(request.url.params)
         return httpx.Response(200, json={"issues": []})
 
-    with make_client(handler, status_ids=("11", "12")) as client:
+    with make_client(
+        handler, namespace="test-namespace", project="TEST", username="service-user",
+        status_ids=("11", "12"),
+    ) as client:
         client.get_all_issues()
 
     import base64
 
-    assert seen["auth"] == "Basic " + base64.b64encode(b"demo_user:token").decode()
-    assert seen["params"]["namespace_code"] == "demo-namespace"
-    assert seen["params"]["project_code"] == "DEMO"
+    assert seen["auth"] == "Basic " + base64.b64encode(b"service-user:token").decode()
+    assert seen["params"]["namespace_code"] == "test-namespace"
+    assert seen["params"]["project_code"] == "TEST"
     assert seen["params"]["status_id"] == "11,12"
     assert seen["params"]["limit"] == str(tracker_client.PAGE_SIZE)
 
@@ -206,3 +209,26 @@ def test_parse_datetime_variants():
     assert parse_datetime("мусор") is None
     assert parse_datetime(None) is None
     assert parse_datetime(True) is None
+
+@pytest.mark.parametrize("retry_after", ["120", "0" * 5000 + "120"])
+def test_rate_limit_bounds_wait_and_skips_final_sleep(retry_after):
+    pauses = []
+    with TrackerClient(
+        "https://tracker.test",
+        "token",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(429, headers={"Retry-After": retry_after})
+        ),
+        sleep=pauses.append,
+    ) as client:
+        with pytest.raises(TrackerError):
+            client.get_all_issues()
+    assert pauses == [30, 30]
+
+
+def test_rejects_malformed_issue_page():
+    with make_client(
+        lambda _request: httpx.Response(200, json={"issues": [{"key": "DEMO-1"}, None]})
+    ) as client:
+        with pytest.raises(TrackerError):
+            client.get_all_issues()

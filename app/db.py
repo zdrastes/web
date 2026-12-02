@@ -15,61 +15,27 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
 )
-from sqlalchemy import create_engine as sa_create_engine, event
+from sqlalchemy import create_engine as sa_create_engine, event, inspect
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
 Base = declarative_base()
 
-# Стартовые группы = контуры дашборда (раздел «все контуры»).
 DEFAULT_GROUP_NAMES = (
     "Операции", "Продукт", "Разработка", "Поддержка",
     "Инфраструктура", "Аналитика", "Отчётность",
 )
 
-# Стартовые расшифровки меток: показываются на дашборде вместо «сырого» имени метки.
-# Админ может изменить любую расшифровку в «Настройках меток»; пустая строка = без расшифровки.
-DEFAULT_LABEL_NOTES = {
-    "demo_access": "Доступ к задачам демо-проекта",
-    "demo_report": "Замечания к отчётам и данным",
-}
+DEFAULT_LABEL_NOTES: dict[str, str] = {}
 
-# Стартовые продукты: демо-проект для публичной версии. Коды чтения задач
-# настраиваются в .env (TRACKER_NAMESPACE / TRACKER_PROJECT).
-DEFAULT_PRODUCTS = (
-    {"name": "DEMO", "namespace": "demo-namespace", "project_code": "DEMO"},
-    {"name": "DEMO-STORE", "namespace": "demo-namespace", "project_code": "DEMO-STORE"},
-    {"name": "DEMO-TRANS", "namespace": "demo-namespace", "project_code": "DEMO-TRANS"},
-)
-
-# В ранних версиях в стартовые продукты попадали alias'ы создания задач — по ним
-# выборка задач не возвращает ничего (см. fix_legacy_product_codes).
-LEGACY_PRODUCT_CODES = {
-    ("legacy-namespace", "legacy-store"): ("demo-namespace", "DEMO-STORE"),
-    ("legacy-namespace", "legacy-trans"): ("demo-namespace", "DEMO-TRANS"),
-}
-
-# Функции, выдаваемые пользователю чекбоксами в карточке (вкладка «Пользователи»);
-# без «Доступа к отчёту» пользователь не видит дашборд вообще.
-# «Скачать HTML» отдельной функции не требует — кнопка видна всем с «dashboard».
 USER_FUNCTIONS = ("dashboard", "sync", "settings", "period", "sprints", "users")
 
-# Пресеты ролей: выбор роли проставляет чекбоксы, админ может донастроить вручную.
 ROLE_PRESETS = {
     "admin": list(USER_FUNCTIONS),
     "editor": ["dashboard", "sync", "settings", "period", "sprints"],
     "viewer": ["dashboard"],
 }
-
-# Функции, добавляемые при старте пользователям, созданным до их появления:
-# спринты раньше открывала функция «period», затем «settings», вкладка пользователей
-# раньше закрывалась ролью админа — без «users» админ не смог бы управлять доступами.
-ROLE_ADDED_FUNCTIONS = {
-    "admin": ("period", "sprints", "users"),
-    "editor": ("period", "sprints"),
-}
-
 
 def utcnow() -> datetime:
     """Наивное UTC-время: SQLite не хранит смещение, пишем всегда в UTC."""
@@ -114,7 +80,6 @@ class LabelGroup(Base):
     product_id = Column(Integer, ForeignKey("products.id"), nullable=False, index=True)
     name = Column(String(200), nullable=False)
     sort_order = Column(Integer, nullable=False, default=0)
-    # «Операции / Продукт / Разработка» — подпись группы (не редактируется в UI v1)
     category = Column(String(100), nullable=True)
 
     labels = relationship(
@@ -176,7 +141,6 @@ class IssueCache(Base):
 
     __tablename__ = "issues_cache"
 
-    # Составной ключ: трекер нумерует задачи внутри проекта (DEMO-100, …)
     product_id = Column(Integer, ForeignKey("products.id"), primary_key=True)
     key = Column(String(100), primary_key=True)
     summary = Column(String(500), nullable=False, default="")
@@ -212,6 +176,15 @@ class SyncState(Base):
     last_error_at = Column(DateTime, nullable=True)
 
 
+class OidcIdentity(Base):
+    """Закрепляет пользователя за парой issuer и subject после первого входа."""
+
+    __tablename__ = "oidc_identities"
+
+    username = Column(String(100), primary_key=True)
+    principal = Column(String(64), unique=True, nullable=False)
+
+
 class SiteUser(Base):
     """Пользователь сайта: роль и разрешённые функции (вкладка «Пользователи»)."""
 
@@ -244,23 +217,37 @@ def create_engine(database_url: str) -> Engine:
     """Создаёт движок; при неверной DB_URL — понятная ошибка вместо трейсбека SQLAlchemy."""
     try:
         url = make_url(database_url)
-    except ArgumentError as error:
+    except ArgumentError:
         raise RuntimeError(
-            f"Не удалось разобрать DB_URL: {database_url!r}. "
+            "Не удалось разобрать DB_URL. "
             "Пример значения в .env: DB_URL=sqlite:///l2_analytics.db "
             "(пустая строка — берётся файл рядом с проектом)."
-        ) from error
+        ) from None
     if url.drivername.startswith("sqlite"):
         engine = sa_create_engine(
-            url, connect_args={"check_same_thread": False, "timeout": 30.0}
+            url, hide_parameters=True, connect_args={"check_same_thread": False, "timeout": 30.0}
         )
         event.listens_for(engine, "connect")(_set_sqlite_pragmas)
         return engine
-    return sa_create_engine(url)
+    return sa_create_engine(url, hide_parameters=True)
 
 
 def session_factory(engine: Engine):
     return sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+
+
+def require_clean_database(engine: Engine) -> None:
+    """Отклоняет базы, которым требуется очистка перед переносом в прод."""
+    existing = set(inspect(engine).get_table_names())
+    with session_factory(engine)() as session:
+        has_fixtures = (
+            "products" in existing
+            and session.query(Product.id)
+            .filter(Product.namespace.in_(("demo-namespace", "legacy-namespace")))
+            .first() is not None
+        )
+        if has_fixtures:
+            raise RuntimeError("Обнаружены тестовые продукты. Для запуска укажите чистую БД в DB_URL.")
 
 
 def init_db(engine: Engine, default_products: list[dict[str, str]] | None = None) -> None:
@@ -268,31 +255,15 @@ def init_db(engine: Engine, default_products: list[dict[str, str]] | None = None
     Base.metadata.create_all(engine)
     seed_default_products(engine, default_products)
     migrate_legacy(engine)
-    fix_legacy_product_codes(engine)
     seed_default_groups(engine)
 
 
-def fix_legacy_product_codes(engine: Engine) -> None:
-    """Базы, созданные с alias'ами создания задач в продуктах.
-
-    Задачи читаются по кодам проектов, поэтому по alias'ам
-    синхронизация всегда получала пустой список. Меняем только строки с точной прежней
-    связкой — правки администратора не трогаем.
-    """
-    with session_factory(engine)() as session:
-        for product in session.query(Product).all():
-            codes = LEGACY_PRODUCT_CODES.get((product.namespace, product.project_code))
-            if codes:
-                product.namespace, product.project_code = codes
-        session.commit()
-
-
 def seed_default_products(engine: Engine, specs: list[dict[str, str]] | None = None) -> None:
-    """Первый старт: продукт из настроек (.env) + демо-продукты из DEFAULT_PRODUCTS."""
+    """Первый старт: продукты, явно заданные в конфигурации."""
     with session_factory(engine)() as session:
         if session.query(Product).first() is not None:
             return
-        for order, spec in enumerate(specs if specs is not None else DEFAULT_PRODUCTS):
+        for order, spec in enumerate(specs or ()):
             session.add(
                 Product(
                     name=str(spec["name"]),
@@ -416,25 +387,6 @@ def provision_oidc_user(session, claims: dict[str, Any], admins: frozenset[str])
     elif not user.display_name and claims.get("display_name"):
         user.display_name = str(claims["display_name"]).strip()
     return user
-
-
-def upgrade_user_permissions(engine: Engine) -> None:
-    """Добавляет функции из ROLE_ADDED_FUNCTIONS тем, у кого их ещё нет.
-
-    Только добавление: намеренно отнятые старые функции (например «download»
-    у админа) не возвращаются.
-    """
-    with session_factory(engine)() as session:
-        changed = False
-        for user in session.query(SiteUser).all():
-            grants = ROLE_ADDED_FUNCTIONS.get(user.role) or ()
-            permissions = list(user.permissions or [])
-            missing = [func for func in grants if func not in permissions]
-            if missing:
-                user.permissions = permissions + missing
-                changed = True
-        if changed:
-            session.commit()
 
 
 def ensure_sync_state(session) -> SyncState:

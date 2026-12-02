@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 PAGE_SIZE = 500
 MAX_PAGES = 500
 MAX_ATTEMPTS = 3
+MAX_RETRY_AFTER_SECONDS = 30
 RETRY_PAUSE_SECONDS = 2.0
 PAGE_PAUSE_SECONDS = 1.0
 DEFAULT_TIMEOUT_SECONDS = 30.0
@@ -31,8 +32,11 @@ LABEL_FIELD_IDS = frozenset({
     KNOWN_LABELS_FIELD_ID,
     "00000000-0000-0000-0000-000000000002",  # «Метки»
     "00000000-0000-0000-0000-000000000003",  # «Метки склада»
+    "5844651c-d70a-4afe-a139-3659c8d7661f",  # SPL «Метки»
+    "d564db15-d2dd-4037-964f-3094317b2b62",  # WMS «Метки»
+    "1ee5b170-9812-48ae-8d46-1976a8bda0c1",  # WMS «Метки склада»
 })
-LABEL_FIELD_NAMES = frozenset({"Метки", "Label New"})
+LABEL_FIELD_NAMES = frozenset({"Метки", "Метки склада", "Label New"})
 
 KEY_CANDIDATES = ("key", "id", "issue_id", "issueId")
 SUMMARY_CANDIDATES = ("summary", "name", "title", "subject")
@@ -150,6 +154,18 @@ def normalize_issue(raw: Any) -> dict[str, Any] | None:
         logger.debug("Задача без распознаваемого ключа: %r", sorted(raw))
         return None
     status = _pick(raw, STATUS_CANDIDATES)
+    executor = raw.get("executor")
+    state = raw.get("state")
+    category = state.get("category") if isinstance(state, dict) else None
+    task_metadata = {
+        "executor": {
+            field: value for field in ("login", "firstName", "lastName")
+            if isinstance(value := executor.get(field), str)
+        } if isinstance(executor, dict) else {},
+        "closedAt": bool(raw.get("closedAt")),
+        "isActive": raw.get("isActive") is not False,
+        "state": {"category": {"code": category.get("code")}} if isinstance(category, dict) else {},
+    }
     return {
         "key": str(key),
         "summary": str(_pick(raw, SUMMARY_CANDIDATES) or ""),
@@ -157,7 +173,7 @@ def normalize_issue(raw: Any) -> dict[str, Any] | None:
         "labels": extract_labels(raw),
         "created_at": parse_datetime(_pick(raw, CREATED_AT_CANDIDATES)),
         "updated_at": parse_datetime(_pick(raw, UPDATED_AT_CANDIDATES)),
-        "raw": raw,
+        "raw": task_metadata,
     }
 
 
@@ -168,14 +184,16 @@ class TrackerClient:
         self,
         base_url: str,
         token: str,
-        namespace: str = "demo-namespace",
-        project: str = "DEMO",
+        namespace: str = "",
+        project: str = "",
         status_ids: tuple[str, ...] = (),
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        *,
+        username: str = "",
     ) -> None:
-        credentials = base64.b64encode(f"demo_user:{token}".encode()).decode()
+        credentials = base64.b64encode(f"{username}:{token}".encode()).decode()
         self._namespace = namespace
         self._project = project
         self._status_ids = status_ids
@@ -216,12 +234,19 @@ class TrackerClient:
                 response = self._client.get("/public-api/v1/issues", params=params)
             except httpx.HTTPError as error:
                 if attempt == MAX_ATTEMPTS - 1:
-                    raise TrackerError(f"Трекер недоступен: {error}") from error
+                    raise TrackerError("Трекер недоступен") from error
                 self._sleep(RETRY_PAUSE_SECONDS * (attempt + 1))
                 continue
             if response.status_code == 429:
-                retry_after = response.headers.get("Retry-After", "")
-                pause = int(retry_after) + 2 if retry_after.isdigit() else 5 * (attempt + 1)
+                if attempt == MAX_ATTEMPTS - 1:
+                    break
+                retry_after = response.headers.get("Retry-After", "").strip()
+                pause = 5 * (attempt + 1)
+                if retry_after.isascii() and retry_after.isdecimal():
+                    seconds = retry_after.lstrip("0")
+                    pause = MAX_RETRY_AFTER_SECONDS
+                    if len(seconds) <= 2:
+                        pause = min(int(seconds or "0") + 2, MAX_RETRY_AFTER_SECONDS)
                 self._sleep(pause)
                 continue
             if response.status_code == 200:
@@ -229,7 +254,7 @@ class TrackerClient:
             if 500 <= response.status_code < 600 and attempt < MAX_ATTEMPTS - 1:
                 self._sleep(RETRY_PAUSE_SECONDS)
                 continue
-            raise TrackerError(f"Трекер ответил {response.status_code}: {response.text[:200]}")
+            raise TrackerError(f"Трекер ответил HTTP {response.status_code}")
 
         raise TrackerError(f"Страница offset={offset} не загружена за {MAX_ATTEMPTS} попыток")
 
@@ -242,7 +267,9 @@ class TrackerClient:
         issues = payload.get("issues") if isinstance(payload, dict) else None
         if not isinstance(issues, list):
             raise TrackerError("В ответе трекера нет списка issues")
-        return [item for item in issues if isinstance(item, dict)]
+        if any(not isinstance(item, dict) for item in issues):
+            raise TrackerError("Список issues содержит некорректную запись")
+        return issues
 
     def close(self) -> None:
         self._client.close()

@@ -49,6 +49,7 @@ def test_sqlite_engine_enables_wal_and_busy_timeout(tmp_path):
 
 
 def test_keycloak_configured_requires_all_values(monkeypatch):
+    monkeypatch.setenv("KEYCLOAK_ENABLED", "1")
     """Вход работает только с полным набором KEYCLOAK_*: частично заданный — не настроен."""
     values = {
         "KEYCLOAK_ISSUER": "https://keycloak.test/realms/l2",
@@ -59,8 +60,26 @@ def test_keycloak_configured_requires_all_values(monkeypatch):
     for name, value in values.items():
         monkeypatch.setenv(name, value)
     assert load_settings().keycloak_configured is True
-
     for missing in values:
         for name, value in values.items():
             monkeypatch.setenv(name, "" if name == missing else value)
         assert load_settings().keycloak_configured is False, missing
+
+def test_vault_file_supplies_credentials_without_interpolation(monkeypatch, tmp_path):
+    values = tmp_path / "settings"
+    values.write_text(
+        "TRACKER_TOKEN='secret-${LITERAL}'\nTRACKER_BASE_URL=https://tracker.test\nTRACKER_USERNAME=service\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VAULT_CONFIG_FILE", str(values))
+    monkeypatch.setenv("TRACKER_TOKEN", "environment-token")
+    settings = load_settings()
+    assert settings.tracker_configured
+    assert settings.tracker_token == "secret-${LITERAL}"
+    assert settings.tracker_token not in repr(settings)
+
+
+def test_rejects_tracker_without_tls(monkeypatch):
+    monkeypatch.setenv("TRACKER_BASE_URL", "http://tracker.test")
+    with pytest.raises(RuntimeError, match="TRACKER_BASE_URL"):
+        load_settings()

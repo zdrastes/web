@@ -28,7 +28,7 @@ import httpx
 from authlib.jose import JsonWebKey, JsonWebToken
 from authlib.jose.errors import JoseError
 
-from .config import Settings
+from .config import Settings, is_https_url
 
 OIDC_STATE_COOKIE = "l2_oidc"
 STATE_COOKIE_MAX_AGE_SECONDS = 600
@@ -44,14 +44,7 @@ class KeycloakError(RuntimeError):
 
 def is_configured(settings: Settings) -> bool:
     """True — все KEYCLOAK_* заданы; иначе вход вернёт понятную 503."""
-    return all(
-        (
-            settings.keycloak_issuer,
-            settings.keycloak_client_id,
-            settings.keycloak_client_secret,
-            settings.keycloak_redirect_uri,
-        )
-    )
+    return settings.keycloak_configured
 
 
 _configuration_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -72,6 +65,14 @@ def discover(settings: Settings) -> dict[str, Any]:
             document = response.json()
     except (httpx.HTTPError, ValueError) as error:
         raise KeycloakError(f"Keycloak недоступен ({url}): {error}") from error
+    if not isinstance(document, dict) or document.get("issuer") != settings.keycloak_issuer.rstrip("/"):
+        raise KeycloakError("Issuer в конфигурации Keycloak не совпадает")
+    for field in ("authorization_endpoint", "token_endpoint", "jwks_uri", "end_session_endpoint"):
+        value = document.get(field)
+        if field == "end_session_endpoint" and value is None:
+            continue
+        if not isinstance(value, str) or not is_https_url(value):
+            raise KeycloakError("Некорректный адрес в конфигурации Keycloak")
     _configuration_cache[settings.keycloak_issuer] = (now, document)
     return document
 
@@ -128,7 +129,7 @@ def pack_state_cookie(settings: Settings, data: dict[str, str]) -> str:
 
 def unpack_state_cookie(settings: Settings, value: str | None) -> dict[str, str] | None:
     """Обратное pack_state_cookie; None — подпись не совпала, устарел или битый."""
-    if not value or "." not in value:
+    if not value or len(value) > 4096 or not value.isascii() or "." not in value:
         return None
     payload, _, signature = value.rpartition(".")
     if not hmac.compare_digest(_signature(settings.keycloak_client_secret, payload.encode("ascii")), signature):
@@ -139,7 +140,10 @@ def unpack_state_cookie(settings: Settings, value: str | None) -> dict[str, str]
         return None
     if not isinstance(data, dict):
         return None
-    if int(time.time()) - int(data.get("iat") or 0) > STATE_COOKIE_MAX_AGE_SECONDS:
+    issued = data.get("iat")
+    if isinstance(issued, bool) or not isinstance(issued, int):
+        return None
+    if not 0 <= int(time.time()) - issued <= STATE_COOKIE_MAX_AGE_SECONDS:
         return None
     if any(not isinstance(data.get(field), str) or not data[field] for field in ("state", "nonce", "verifier")):
         return None
@@ -168,38 +172,53 @@ def exchange_code(
                 raise KeycloakError(
                     f"Keycloak отклонил код авторизации (HTTP {token_response.status_code})"
                 )
-            id_token = token_response.json().get("id_token")
-            if not id_token:
+            token_data = token_response.json()
+            id_token = token_data.get("id_token") if isinstance(token_data, dict) else None
+            if not isinstance(id_token, str) or not id_token:
                 raise KeycloakError("Keycloak не вернул id_token")
             jwks_response = client.get(configuration["jwks_uri"])
             jwks_response.raise_for_status()
             jwks = jwks_response.json()
-    except httpx.HTTPError as error:
-        raise KeycloakError(f"Keycloak недоступен: {error}") from error
+    except (httpx.HTTPError, ValueError) as error:
+        raise KeycloakError("Ошибка обмена с Keycloak") from error
     return _decode_id_token(settings, id_token, jwks, expected_nonce)
 
 
 def _decode_id_token(
     settings: Settings, id_token: str, jwks: dict[str, Any], expected_nonce: str
 ) -> dict[str, str]:
-    claims = JsonWebToken(["RS256"]).decode(
-        id_token,
-        JsonWebKey.import_key_set(jwks),
-        claims_options={
-            "iss": {"value": settings.keycloak_issuer.rstrip("/")},
-            "aud": {"value": settings.keycloak_client_id},
-        },
-    )
     try:
+        claims = JsonWebToken(["RS256"]).decode(
+            id_token,
+            JsonWebKey.import_key_set(jwks),
+            claims_options={
+                "iss": {"essential": True, "value": settings.keycloak_issuer.rstrip("/")},
+                "aud": {"essential": True, "value": settings.keycloak_client_id},
+                "exp": {"essential": True},
+                "iat": {"essential": True},
+                "sub": {"essential": True},
+            },
+        )
         claims.validate(leeway=ID_TOKEN_CLOCK_LEEWAY_SECONDS)
-    except JoseError as error:
-        raise KeycloakError(f"id_token не прошёл проверку: {error}") from error
-    if not hmac.compare_digest(str(claims.get("nonce") or ""), expected_nonce):
+    except (JoseError, ValueError, TypeError, KeyError) as error:
+        raise KeycloakError("id_token не прошёл проверку") from error
+    audience = claims["aud"]
+    party = claims.get("azp")
+    if (party is not None or isinstance(audience, list) and len(audience) > 1) and party != settings.keycloak_client_id:
+        raise KeycloakError("Некорректный azp в id_token")
+    nonce = claims.get("nonce")
+    if not isinstance(nonce, str) or not hmac.compare_digest(nonce.encode(), expected_nonce.encode()):
         raise KeycloakError("Keycloak вернул id_token с чужим nonce")
-    username = str(claims.get("preferred_username") or "").strip()
-    if not username:
+    username = claims.get("preferred_username")
+    if not isinstance(username, str) or not 1 <= len(username) <= 100 or any(char.isspace() for char in username):
         raise KeycloakError("Keycloak не вернул preferred_username в id_token")
-    result = {"username": username, "display_name": str(claims.get("name") or "").strip()}
+    subject = claims["sub"]
+    if not isinstance(subject, str) or not subject or len(subject) > 255:
+        raise KeycloakError("Некорректный sub в id_token")
+    result = {
+        "username": username, "subject": subject,
+        "display_name": str(claims.get("name") or "").strip()[:200],
+    }
     if claims.get("employee_id") is not None:
         result["employee_id"] = str(claims["employee_id"])
     return result

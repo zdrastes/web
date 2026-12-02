@@ -39,13 +39,13 @@ def state_from_cookie(client) -> dict:
     return challenge
 
 
-def login_via_keycloak(client, monkeypatch, username="admin", display_name=""):
+def login_via_keycloak(client, monkeypatch, username="admin", display_name="", subject=None, expected_status=303):
     """Полный вход через /auth/login -> /auth/callback с моком обмена кода."""
     seen = {}
 
     def fake_exchange(settings, code, code_verifier, expected_nonce):
         seen.update(code=code, code_verifier=code_verifier, expected_nonce=expected_nonce)
-        return {"username": username, "display_name": display_name}
+        return {"username": username, "subject": subject or username, "display_name": display_name}
 
     monkeypatch.setattr(keycloak, "exchange_code", fake_exchange)
     redirect = client.get("/auth/login", follow_redirects=False)
@@ -56,7 +56,7 @@ def login_via_keycloak(client, monkeypatch, username="admin", display_name=""):
         params={"code": "single-use-code", "state": challenge["state"]},
         follow_redirects=False,
     )
-    assert response.status_code == 303, response.text
+    assert response.status_code == expected_status, response.text
     # обмен кода получил verifier/nonce из cookie, а не заглушки
     assert seen["code"] == "single-use-code"
     assert seen["code_verifier"] == challenge["verifier"]
@@ -69,7 +69,7 @@ def test_login_requires_configuration(tmp_path, make_settings):
     client = TestClient(create_app(settings))
     response = client.get("/auth/login")
     assert response.status_code == 503
-    assert "KEYCLOAK_" in response.json()["detail"]
+    assert "SSO" in response.json()["detail"]
 
 
 def test_login_redirects_to_keycloak_with_pkce(client, fake_discovery):
@@ -140,7 +140,7 @@ def test_existing_user_permissions_survive_relogin(tmp_path, make_settings, fake
     """Повторный вход не сбрасывает выданные админом функции."""
     settings = make_settings(tmp_path)
     engine = app_db.create_engine(settings.database_url)
-    app_db.init_db(engine)
+    app_db.init_db(engine, default_products=[])
     with app_db.session_factory(engine)() as session:
         session.add(app_db.SiteUser(
             username="ann.petrova",
@@ -167,7 +167,8 @@ def test_callback_reports_exchange_failure(client, fake_discovery, monkeypatch):
         "/auth/callback", params={"code": "c", "state": challenge["state"]}, follow_redirects=False
     )
     assert response.status_code == 502
-    assert "отклонил код" in response.text
+    assert "SSO временно недоступен" in response.text
+    assert "отклонил код" not in response.text
     # сессия не создана
     assert client.get("/api/me").json()["username"] is None
 
@@ -239,3 +240,33 @@ def test_logout_without_keycloak_clears_session_locally(client, monkeypatch):
     body = client.post("/auth/logout").json()
     assert body == {"ok": True, "logout_url": None}
     assert client.get("/api/me").json()["username"] is None
+
+def test_oidc_reused_username_cannot_take_over_account(client, monkeypatch, fake_discovery):
+    login_via_keycloak(client, monkeypatch, subject="first-account")
+    client.cookies.clear()
+    login_via_keycloak(client, monkeypatch, subject="replacement-account", expected_status=403)
+    assert client.get("/api/me").json()["username"] is None
+
+def test_signed_id_token_requires_expiration_and_valid_audience(make_settings):
+    import time
+    from authlib.jose import JsonWebKey, JsonWebToken
+
+    settings = make_settings()
+    private = JsonWebKey.generate_key("RSA", 2048, is_private=True)
+    jwks = {"keys": [private.as_dict(is_private=False)]}
+    now = int(time.time())
+    claims = {
+        "exp": now + 120, "iat": now, "iss": settings.keycloak_issuer,
+        "aud": settings.keycloak_client_id, "nonce": "nonce",
+        "sub": "sso-identity", "preferred_username": "user",
+    }
+    jwt = JsonWebToken(["RS256"])
+    def sign(payload):
+        return jwt.encode({"alg": "RS256"}, payload, private).decode("ascii")
+
+    assert keycloak._decode_id_token(settings, sign(claims), jwks, "nonce")["subject"] == "sso-identity"
+    without_exp = {field: value for field, value in claims.items() if field != "exp"}
+    with pytest.raises(keycloak.KeycloakError):
+        keycloak._decode_id_token(settings, sign(without_exp), jwks, "nonce")
+    with pytest.raises(keycloak.KeycloakError):
+        keycloak._decode_id_token(settings, sign({**claims, "aud": "another-app"}), jwks, "nonce")

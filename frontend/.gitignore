@@ -1,0 +1,14 @@
+/node_modules/
+/.vite/
+/dist/
+/dist-pilot/
+/coverage/
+/test-results/
+/design-test-results/
+/pilot-test-results/
+/legacy-test-results/
+/playwright-report/
+/playwright/.cache/
+/playwright/.auth/
+/storybook-static/
+*.tsbuildinfo

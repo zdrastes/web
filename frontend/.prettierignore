@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-pilot/
+test-results/
+design-test-results/
+pilot-test-results/
+legacy-test-results/
+playwright-report/
+storybook-static/

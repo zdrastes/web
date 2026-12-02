@@ -1,0 +1,84 @@
+include:
+  - project: &ci_tmpl_project "devops/ci/templates"
+    ref: &ci_tmpl_vers "v4.11"
+    file: "/pipelines/python.yml"
+
+variables:
+  CI_TMPL_PROJECT: *ci_tmpl_project
+  CI_TMPL_PROJECT_VERSION: *ci_tmpl_vers
+
+  CI_TMPL_HELM_RELEASE_NAMESPACE: "l2-support"
+
+  CI_TMPL_HELM_RELEASE_NAMES: "support-hub"
+
+  CI_TMPL_HELM_CHARTS: "oci://harbor.wildberries.ru/devops/helm/charts/common-deploy@v10.1.0"
+
+  # Совместимость с обязательной переменной шаблона. Выкатка dev правилами закрыта.
+  CI_TMPL_KUBE_CLUSTERS_DEV: "k8s.dev-du"
+  CI_TMPL_KUBE_CLUSTERS_STAGE: "k8s.stage-el"
+  CI_TMPL_KUBE_CLUSTERS_PROD: "k8s.prod-xs"
+
+  # В namespace нет dev-ролей Vault для Kubernetes. Доступ при деплое проверяет prepare_kubeconfig.
+  CI_CHECK_VAULT_K8S_ACCESS: "false"
+
+  CI_TMPL_HELM_DEPLOY_BACKEND: "nelm"
+
+  # Фиксируем версию уведомлений, совместимую с шаблоном CI.
+  NOTIFICATOR_PROJECT: "devops/ci/modules/notificator"
+  NOTIFICATOR_VERSION: "v0.1.6"
+
+  PY_IMAGE_VERSION: "3.12-alpine"
+
+  PY_LINT_PATHS: "./app"
+
+  PIP_DEFAULT_TIMEOUT: "60"
+  SUPPORTHUB_NODE_CI_IMAGE: "node:26.13.0-bookworm-slim"
+
+frontend:quality:
+  stage: .pre
+  image: $SUPPORTHUB_NODE_CI_IMAGE
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH || $CI_COMMIT_TAG'
+  script:
+    - npm --prefix frontend ci --no-audit --no-fund
+    - npm --prefix frontend run typecheck
+    - npm --prefix frontend run lint
+    - npm --prefix frontend run lint:styles
+    - npm --prefix frontend run format
+    - npm --prefix frontend run check:boundaries
+    - npm --prefix frontend test
+    - npm --prefix frontend run build:pilot
+    - npm --prefix frontend run build:storybook
+
+frontend:visual:
+  stage: .pre
+  tags:
+    - $SUPPORTHUB_WINDOWS_RUNNER_TAG
+  rules:
+    - if: '$SUPPORTHUB_WINDOWS_RUNNER_TAG && ($CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH)'
+  script:
+    - python -m venv .venv
+    - '& .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt'
+    - $env:PILOT_PYTHON = (Resolve-Path .venv/Scripts/python.exe).Path
+    - $env:BASELINE_OUTPUT_DIR = (Join-Path $PWD 'frontend/legacy-test-results')
+    - npm --prefix frontend ci --no-audit --no-fund
+    - npm --prefix frontend exec playwright -- install chromium
+    - npm --prefix frontend run test:legacy
+    - npm --prefix frontend run test:pilot
+    - npm --prefix frontend run test:design
+  artifacts:
+    when: on_failure
+    paths:
+      - frontend/pilot-test-results/
+      - frontend/design-test-results/
+      - frontend/legacy-test-results/
+
+# Дочерний deploy для stage запускается вручную из разрешённых защищённых веток.
+deploy:
+  rules:
+    - if: >-
+        $CI_TMPL_ENVIRONMENT_NAME == "stage" &&
+        $CI_COMMIT_REF_PROTECTED == "true" &&
+        ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_BRANCH == "stage/stage-support-hub")
+      when: manual
+      allow_failure: false

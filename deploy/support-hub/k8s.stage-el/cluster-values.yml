@@ -1,0 +1,17 @@
+ingress:
+  version: v2
+  enabled: true
+  ingressClassName: wb-drive
+  objects:
+    - servicePort: 80
+      annotations:
+        nginx.ingress.kubernetes.io/use-regex: "true"
+        nginx.ingress.kubernetes.io/rewrite-target: '/$2'
+      hosts:
+        - name: "{{ .Helm.Release.Namespace }}-ingress-controller.{{ .Helm.Release.Namespace }}.{{ .Helm.Release.Cluster }}"
+          path: /l2-support/support-hub(/|$)(.*)
+          tls:
+            enabled: false
+
+vault:
+  entrypoint: "env KEYCLOAK_ENABLED=0 uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --no-proxy-headers --no-access-log"

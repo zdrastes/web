@@ -1,5 +1,4 @@
 /* Стили дашборда «Аналитика L2». Подключается из index.html; порядок секций важен — */
-/* ниже идущие правила перекрывают выше идущие при равной специфичности. */
 
             :root {
                 --purple: #7939cd;
@@ -1137,7 +1136,6 @@
                 }
             }
 
-            /* Keep the legend as compact as the approved composition. */
             .legend-row {
                 padding-top: 5px;
                 padding-bottom: 5px;
@@ -1295,7 +1293,6 @@
                 }
             }
 
-            /* WB working surface: neutral panels, semantic change colors, clear numeric hierarchy. */
             .week-takeaway {
                 font-size: 14px;
                 line-height: 1.6;
@@ -1972,3 +1969,32 @@
                 border-color: var(--purple);
                 color: var(--purple);
             }
+
+.ld-back{display:inline-block;margin-bottom:16px;color:#54447d;text-decoration:none;font-weight:600}
+.ld-back:hover{text-decoration:underline}
+#ld-create-task{display:inline-flex;align-items:center;gap:6px;padding:6px 9px;border-radius:8px;font-size:12px;line-height:1.2;white-space:nowrap;background:#f1edf9;color:#513886;border:1px solid #e6dcf5}
+#ld-create-task[hidden]{display:none}
+#ld-create-task:hover{background:#e8def7}
+#ld-create-task:focus-visible,#ld-task-dialog :focus-visible{outline:2px solid #7953b4;outline-offset:2px}
+#ld-task-dialog{box-sizing:border-box;width:min(440px,calc(100% - 28px));max-height:85dvh;padding:20px;border:1px solid #e6dff2;border-radius:18px;color:#221831;background:white}
+#ld-task-dialog::backdrop{background:#20153258}
+#ld-task-dialog h2{margin:0 0 6px;font-size:20px}
+#ld-task-dialog p,#ld-task-dialog details{font-size:13px}
+#ld-task-dialog label{display:grid;gap:5px;margin:12px 0}
+#ld-task-dialog input,#ld-task-dialog textarea{width:100%;box-sizing:border-box;font:inherit;padding:8px;border:1px solid #ded7e9;border-radius:8px;color:inherit;background:#faf8fd}
+#ld-task-dialog textarea{resize:vertical}
+.ld-task-actions{display:flex;justify-content:flex-end;gap:8px}
+.ld-task-actions button{border:0;border-radius:8px;padding:7px 10px;font:inherit;cursor:pointer}
+.ld-task-actions button[type=submit]{background:#e8def7;color:#513886;font-weight:600}
+#ld-task-list{padding-left:20px;margin-bottom:0}
+#ld-task-list li{margin:0 0 6px;overflow-wrap:anywhere}
+#ld-task-list p{white-space:pre-wrap;margin:3px 0;color:#575064}
+#ld-task-status{min-height:1em;color:#513886}
+#analytics-l2-dashboard #portal-help-button{width:40px;padding-inline:0;background:#f0f2f5;color:#4e3684;font-weight:650}
+#portal-help{width:min(520px,calc(100% - 32px));max-height:85dvh;padding:18px;border:0;border-radius:20px;color:#1C1E21;background:#fff}
+#portal-help::backdrop{background:#2b224553}
+#portal-help .portal-help-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+#portal-help details{margin-top:7px;padding:10px;background:#F3F5F8;border-radius:10px}
+#portal-help summary{cursor:pointer;font-weight:650}
+#portal-help p{font-size:13px;line-height:1.5;margin:7px 0 0}
+#portal-help-close{cursor:pointer;border:0;border-radius:12px;background:#f0f2f5;color:#4e3684;padding:8px 12px;font:inherit}

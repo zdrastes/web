@@ -21,6 +21,10 @@ class SyncNotConfigured(RuntimeError):
     """В .env нет TRACKER_TOKEN — синхронизация невозможна."""
 
 
+class SyncInProgress(RuntimeError):
+    """Синхронизация уже выполняется в этом процессе."""
+
+
 def perform_sync(
     settings: Settings,
     session_factory: Callable[[], object],
@@ -50,16 +54,22 @@ def perform_sync(
             namespace=product["namespace"],
             project=product["project_code"],
             status_ids=settings.tracker_status_ids,
+            username=settings.tracker_username,
         )
         try:
             raw_issues = client.get_all_issues()
+            normalized = []
+            for raw in raw_issues:
+                issue = normalize_issue(raw)
+                if issue is None:
+                    raise TrackerError("Снимок задач содержит запись без ключа")
+                normalized.append(issue)
         except TrackerError as error:
             errors.append(f"{product['name']}: {error}")
             continue
         finally:
             if client_factory is None:
                 client.close()
-        normalized = [item for item in (normalize_issue(raw) for raw in raw_issues) if item is not None]
         synced_at = utcnow()
         with session_factory() as session:
             stored += db.upsert_issues(session, product["id"], normalized, synced_at)
@@ -72,20 +82,17 @@ def perform_sync(
         )
 
     if errors:
-        record_failure(session_factory, "; ".join(errors))
-        if fetched:
-            # Часть продуктов синхронизировалась: кэш частично свежий, но помечен ошибкой
-            with session_factory() as session:
-                state = db.get_sync_state(session)
-                state.last_success_at = utcnow()
-                session.commit()
-    else:
-        synced_at = utcnow()
-        with session_factory() as session:
-            state = db.get_sync_state(session)
-            state.last_success_at = synced_at
-            state.last_error = None
-            session.commit()
+        # Дата успешной синхронизации относится ко всему кэшу.
+        message = "; ".join(errors)
+        record_failure(session_factory, message)
+        raise TrackerError(message)
+
+    synced_at = utcnow()
+    with session_factory() as session:
+        state = db.get_sync_state(session)
+        state.last_success_at = synced_at
+        state.last_error = None
+        session.commit()
     return {"fetched": fetched, "stored": stored, "removed": removed}
 
 

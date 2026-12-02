@@ -5,6 +5,7 @@ from sqlalchemy.orm import sessionmaker
 from app import db
 from app.sync_service import perform_sync
 from app.sync_service import SyncNotConfigured
+from app.tracker_client import TrackerError
 
 
 class FakeSettings:
@@ -31,7 +32,10 @@ class FakeClient:
 
 
 def make_session_factory(engine):
-    db.init_db(engine)
+    db.init_db(engine, default_products=[
+        {"name": name, "namespace": "fixture", "project_code": name}
+        for name in ("DEMO", "DEMO-STORE", "DEMO-TRANS")
+    ])
     return sessionmaker(bind=engine, expire_on_commit=False)
 
 
@@ -78,4 +82,23 @@ def test_perform_sync_without_namespace_raises(tmp_path):
 
     with pytest.raises(SyncNotConfigured):
         perform_sync(FakeSettings(), factory, lambda product: None)
+    engine.dispose()
+
+
+def test_malformed_snapshot_keeps_cache_but_valid_empty_snapshot_clears_it(tmp_path):
+    engine = db.create_engine("sqlite:///" + (tmp_path / "sync.db").as_posix())
+    factory = make_session_factory(engine)
+    samples = {"DEMO": [issue("DEMO-1"), issue("DEMO-2")]}
+
+    def make_client(product):
+        return FakeClient(samples, product)
+
+    perform_sync(FakeSettings(), factory, make_client)
+    samples["DEMO"] = [issue("DEMO-1"), {}]
+    with pytest.raises(TrackerError):
+        perform_sync(FakeSettings(), factory, make_client)
+    with factory() as session:
+        assert {row.key for row in session.query(db.IssueCache)} == {"DEMO-1", "DEMO-2"}
+    samples["DEMO"] = []
+    assert perform_sync(FakeSettings(), factory, make_client)["removed"] == 2
     engine.dispose()

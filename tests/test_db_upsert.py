@@ -9,7 +9,10 @@ from app.db import utcnow
 
 
 def make_session(engine):
-    db.init_db(engine)
+    db.init_db(engine, default_products=[
+        {"name": name, "namespace": "fixture", "project_code": name}
+        for name in ("DEMO", "DEMO-STORE", "DEMO-TRANS")
+    ])
     return sessionmaker(bind=engine, expire_on_commit=False)()
 
 

@@ -1,0 +1,11 @@
+# Действуют раньше common-svc-values.yml и cluster-values.yml.
+chartMeta:
+  owner: logistics-devops
+  maintainers:
+    - tihomirov.anton8
+    - ustyugov.nikita3
+
+# Доступ к Harbor с собранным образом: секрет создаёт команда CI/CD
+# вместе с K8s namespace (один на namespace — общий для сервисов).
+imagePullSecrets:
+  - name: harbor-registry-secret

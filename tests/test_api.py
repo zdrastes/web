@@ -1,8 +1,13 @@
+from datetime import date
+from functools import partial
+
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from app import auth
 from app import db as app_db
+from app import sync_service
 from app.main import create_app
 
 
@@ -32,11 +37,10 @@ def login(client, username="admin"):
 def test_index_serves_dashboard(client):
     response = client.get("/")
     assert response.status_code == 200
-    assert 'js/dashboard-core.js' in response.text
-    assert 'css/dashboard.css' in response.text
-    assert 'id="ld-source-data"' in response.text
-    # Ядро дашборда отдаётся отдельным файлом и объявляет публичный API
-    assert "L2Dashboard" in client.get("/js/dashboard-core.js").text
+    assert 'Vue analytics.html' in response.text
+    assert 'id="ld-source-data"' in client.get('/l2-report.html').text
+    assert "/offline-report-assets/report.js" in client.get("/l2-report.html").text
+    assert client.get("/offline-report-assets/report.js").status_code == 200
     assert "topbar" in client.get("/css/dashboard.css").text
 
 
@@ -76,19 +80,18 @@ def test_logout_drops_session(client):
 def test_data_has_dashboard_format_with_seeded_groups(client):
     login(client)
     payload = client.get("/api/data").json()
-    assert payload["source"] == "demo-tracker"
+    assert payload["source"] == "wb-tracker"
     assert payload["stale"] is False
     data = payload["data"]
     assert len(data["weeks"]) == 6
     names = [product["name"] for product in data["products"]]
     # кэш пуст: итоги считаются по всем задачам каждого продукта — пока нули
-    assert names == ["DEMO", "DEMO-STORE", "DEMO-TRANS"]
+    assert names == ["SPL"]
     assert all(product["counts"] == [0] * 6 for product in data["products"])
     # дефолтные группы (Операции, Продукт, …) принадлежат первому продукту
     assert [group["name"] for group in data["products"][0]["groups"]] == [
         "Операции", "Продукт", "Разработка", "Поддержка", "Инфраструктура", "Аналитика", "Отчётность"
     ]
-    assert all(product["groups"] == [] for product in data["products"][1:])
 
 
 def test_data_respects_weeks_param(client):
@@ -122,9 +125,8 @@ def test_settings_put_replaces_groups_atomically(client):
 
     data = client.get("/api/data").json()["data"]
     # продукты не меняются от замены групп; группа без product_id попадает в первый продукт
-    assert [product["name"] for product in data["products"]] == ["DEMO", "DEMO-STORE", "DEMO-TRANS"]
+    assert [product["name"] for product in data["products"]] == ["SPL"]
     assert [group["name"] for group in data["products"][0]["groups"]] == ["Первый контур"]
-    assert all(product["groups"] == [] for product in data["products"][1:])
 
 
 def test_settings_put_rejects_empty_name_and_empty_list(client):
@@ -197,6 +199,77 @@ def test_sync_without_token_returns_503(client):
     response = client.post("/api/sync")
     assert response.status_code == 503
     assert "TRACKER_TOKEN" in response.json()["detail"]
+
+
+def test_wb_tracker_sync_populates_dashboard(make_settings, monkeypatch):
+    projects = []
+
+    def tracker_response(request):
+        assert request.url.path == "/public-api/v1/issues"
+        assert request.url.params["namespace_code"] == "LOGSUPPORT"
+        project = request.url.params["project_code"]
+        projects.append(project)
+        return httpx.Response(200, json={"issues": [{
+            "key": f"{project}-1",
+            "created": "2026-11-10T09:00:00Z",
+            "fields": {"5844651c-d70a-4afe-a139-3659c8d7661f": ["test-label"]},
+        }]})
+
+    transport = httpx.MockTransport(tracker_response)
+    monkeypatch.setattr(sync_service, "TrackerClient", partial(sync_service.TrackerClient, transport=transport))
+    app = create_app(make_settings(tracker_token="fake-token"))
+    endpoints = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+
+    assert endpoints["/api/sync"](_user=None)["stored"] == 1
+    assert projects == ["SPL"]
+    with app.state.session_factory() as session:
+        payload = endpoints["/api/data"](
+            db_session=session, _user=None, weeks=0,
+            date_from=date(2026, 11, 9), date_to=date(2026, 11, 15),
+        )
+        labels = session.query(app_db.IssueCache).filter_by(key="SPL-1").one().labels
+    assert payload["source"] == "wb-tracker"
+    assert [sum(product["counts"]) for product in payload["data"]["products"]] == [1]
+    assert labels == ["test-label"]
+
+
+def test_removed_login_routes_and_portal_access(client):
+    assert client.post("/auth/demo-login").status_code in {404, 405}
+    assert client.get("/openapi.json").status_code == 404
+    assert client.get("/portal/api/tasks").status_code == 401
+    assert client.get("/portal/tasks.html", follow_redirects=False).headers["location"] == "/"
+    login(client, "viewer")
+    assert client.get("/portal/tasks.html").status_code == 200
+    assert client.get("/portal/api/tasks?personal=false").status_code == 403
+    assert client.get("/portal/api/tasks").json() == {"tasks": []}
+
+
+def test_personal_tasks_are_filtered_by_authenticated_username(client):
+    login(client, "viewer")
+    with client.app.state.session_factory() as session:
+        product = session.query(app_db.Product).one()
+        app_db.upsert_issues(session, product.id, [
+            {
+                "key": "OWN-1", "summary": "Own",
+                "raw": {"executor": {"login": "viewer", "firstName": ["unsupported"]},
+                        "state": {"category": {"code": ["unsupported"]}}},
+            },
+            {"key": "OTHER-1", "summary": "Other", "raw": {"executor": {"login": "someone-else"}}},
+        ], app_db.utcnow())
+        session.commit()
+    response = client.get("/portal/api/tasks?profile=someone-else")
+    assert response.status_code == 200
+    assert [task["id"] for task in response.json()["tasks"]] == ["OWN-1"]
+    assert response.json()["tasks"][0]["open"] is True
+
+
+def test_cross_origin_mutation_denied_and_responses_protected(client):
+    login(client)
+    forbidden = client.post("/auth/logout", headers={"Origin": "https://other.test"})
+    assert forbidden.status_code == 403
+    assert forbidden.headers["cache-control"] == "no-store"
+    assert "frame-ancestors 'none'" in forbidden.headers["content-security-policy"]
+    assert client.get("/api/me").json()["username"] == "admin"
 
 
 def test_settings_are_not_available_without_login(client):
@@ -336,7 +409,7 @@ def test_label_notes_defaults_and_round_trip(client):
     """Дефолты отдаются сразу; пустая строка перекрывает дефолт и в /api/data."""
     login(client)
     body = client.get("/api/labels").json()
-    assert body["defaults"]["demo_report"] == "Замечания к отчётам и данным"
+    assert body["defaults"] == {}
     assert body["notes"] == {}
 
     response = client.put("/api/labels", json={"notes": {"demo_report": "", "demo_custom_label_2": "Своя расшифровка"}})
@@ -346,7 +419,7 @@ def test_label_notes_defaults_and_round_trip(client):
     data = client.get("/api/data").json()["data"]
     assert data["label_notes"]["demo_report"] == ""
     assert data["label_notes"]["demo_custom_label_2"] == "Своя расшифровка"
-    assert data["label_notes"]["demo_access"] == "Доступ к задачам демо-проекта"
+    assert "demo_access" not in data["label_notes"]
 
 
 def test_label_notes_put_rejects_empty_label_name(client):
@@ -376,12 +449,11 @@ def test_users_permission_gates_user_management(client):
     assert client.put("/api/users/viewer", json={"display_name": "X"}).status_code == 403
 
 
-def test_upgrade_user_permissions_adds_new_functions(tmp_path, make_settings):
-    """Учётки старых версий получают новые функции: админ — period/sprints/users,
-    редактор — period/sprints."""
+def test_restart_keeps_existing_permissions(tmp_path, make_settings):
+    """Перезапуск сохраняет назначенные права."""
     settings = make_settings(tmp_path)
     engine = app_db.create_engine(settings.database_url)
-    app_db.init_db(engine)
+    app_db.init_db(engine, default_products=[])
     with app_db.session_factory(engine)() as session:
         session.add(app_db.SiteUser(
             username="old_admin",
@@ -401,9 +473,9 @@ def test_upgrade_user_permissions_adds_new_functions(tmp_path, make_settings):
 
     with app_db.session_factory(engine)() as session:
         # «download» раньше была функцией — у старых учёток остаётся и не мешает.
-        assert set(session.get(app_db.SiteUser, "old_admin").permissions) == set(app_db.USER_FUNCTIONS) | {"download"}
+        assert set(session.get(app_db.SiteUser, "old_admin").permissions) == {"dashboard", "sync", "settings", "download"}
         assert set(session.get(app_db.SiteUser, "old_editor").permissions) == {
-            "dashboard", "sync", "settings", "period", "sprints"
+            "dashboard", "sync", "settings"
         }
 
 
@@ -488,7 +560,7 @@ def test_products_crud_round_trip(client):
     """Продукт создаётся, обновляется и удаляется; последний продукт удалить нельзя."""
     login(client)
     seeded = client.get("/api/products").json()["products"]
-    assert [p["name"] for p in seeded] == ["DEMO", "DEMO-STORE", "DEMO-TRANS"]
+    assert [p["name"] for p in seeded] == ["SPL"]
 
     created = client.post("/api/products", json={"name": "Demo", "namespace": "ns", "project_code": "Demo"})
     assert created.status_code == 200, created.text
@@ -501,15 +573,11 @@ def test_products_crud_round_trip(client):
 
     deleted = client.delete(f"/api/products/{fms['id']}")
     assert deleted.status_code == 200
-    assert [p["name"] for p in deleted.json()["products"]] == ["DEMO", "DEMO-STORE", "DEMO-TRANS"]
+    assert [p["name"] for p in deleted.json()["products"]] == ["SPL"]
 
-    # единственный продукт удалить нельзя (после удаления двух останется один)
-    ids = [p["id"] for p in client.get("/api/products").json()["products"]]
-    for product_id in ids[:2]:
-        assert client.delete(f"/api/products/{product_id}").status_code == 200
-    last = client.get("/api/products").json()["products"]
-    assert len(last) == 1
-    assert client.delete(f"/api/products/{last[0]['id']}").status_code == 422
+    # Последний продукт нельзя удалить.
+    last = deleted.json()["products"][0]
+    assert client.delete(f"/api/products/{last['id']}").status_code == 422
 
 
 def test_products_create_rejects_empty_name(client):
@@ -518,10 +586,8 @@ def test_products_create_rejects_empty_name(client):
     assert client.post("/api/products", json={"name": "X", "namespace": "", "project_code": "P"}).status_code == 422
 
 
-def test_l2_report_serves_dashboard(client):
-    """Статический маршрут /l2-report.html отдаёт тот же дашборд, что и «/».
-    Ссылка на него живёт в кнопке «Скачать HTML» дашборда."""
+def test_l2_report_serves_offline_export_template(client):
     response = client.get("/l2-report.html")
     assert response.status_code == 200
-    assert 'js/dashboard-core.js' in response.text
+    assert '/offline-report-assets/report.js' in response.text
     assert 'id="ld-source-data"' in response.text

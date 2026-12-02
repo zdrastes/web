@@ -6,3 +6,4 @@ apscheduler>=3.10,<4
 python-dotenv>=1.0
 # Проверка id_token (подпись RS256 по JWKS, iss/aud/exp) при входе через Keycloak.
 authlib>=1.3,<2
+psycopg>=3.2,<4

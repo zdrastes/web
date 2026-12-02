@@ -1,0 +1,14 @@
+service:
+  ports:
+    - port: 80
+      targetPort: 8000
+      protocol: TCP
+      name: http
+
+vault:
+  enabled: true
+  version: v2
+  type: native
+  entrypoint: "uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --no-proxy-headers --no-access-log"
+  autoEnv:
+    enabled: true

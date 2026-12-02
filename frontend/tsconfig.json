@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "types": ["node", "vite/client"],
+    "strict": true,
+    "noEmit": true,
+    "verbatimModuleSyntax": true
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.vue",
+    "pilot/**/*.ts",
+    "pilot-tests/**/*.ts",
+    "tests/**/*.ts",
+    "e2e/**/*.ts",
+    "visual/**/*.ts",
+    "stories/**/*.ts",
+    "stories/**/*.vue",
+    ".storybook/**/*.ts",
+    "*.config.ts"
+  ]
+}
